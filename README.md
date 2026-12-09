@@ -1,4 +1,4 @@
-# 🎵 High-Fidelity Discord Music Bot (Production Edition)
+# 🎵 High-Fidelity Discord Music Bot
 
 A reliable, single-file Discord Music Bot engineered for **Linux KVM VPS**, **Ubuntu/Debian**, **Pterodactyl/WispByte containers**, and **Python 3.10 – 3.14** hosts.
 
@@ -54,6 +54,7 @@ A reliable, single-file Discord Music Bot engineered for **Linux KVM VPS**, **Ub
 | `/autoplay` | ♾️ Toggle smart autoplay recommendations when queue finishes |
 | `/ping` | 🏓 Check Gateway WebSocket latency and host uptime |
 | `/status` | 📊 Inspect FFmpeg, Opus, Spotify, and active audio streams |
+| `/musicdiagnostics` | 🩺 Owner/Admin-only universal network, UDP/STUN, voice & dependency diagnostics |
 
 ---
 
@@ -61,12 +62,7 @@ A reliable, single-file Discord Music Bot engineered for **Linux KVM VPS**, **Ub
 
 Install, configure, update, restart, monitor logs, and uninstall everything from a single script (`install.sh`):
 
-```bash
-git clone https://github.com/GAMERADITYA764/music-bot.git
-cd music-bot
-chmod +x install.sh
-sudo ./install.sh
-```
+```bash <(curl -fsSL https://raw.githubusercontent.com/GAMERADITYA764/music-bot/main/install.sh)```
 
 Select `[1] Install Music Bot` from the **MUSIC BOT MANAGER** menu. The installer automatically:
 - Detects your Linux distribution, package manager, disk space, network connectivity, and init system (`systemd` or non-systemd container fallback).
@@ -105,8 +101,7 @@ LOG_LEVEL=INFO
 2. Set startup command to install `requirements.txt` and run `python3 bot.py`.
 3. Configure `.env` or container environment variables (`DISCORD_TOKEN`, `COMMAND_PREFIX`, `FOOTER_TEXT`, `MUSIC_DEFAULT_VOLUME`, `MUSIC_247_ENABLED`, etc.).
 
-### Troubleshooting
-- **Bot fails to start (`DISCORD_TOKEN` invalid)**: Run `sudo ./install.sh` → `[7] Edit Bot Configuration` → `[1] Change Discord Bot Token`.
-- **No audio / Opus error on Linux**: Ensure `libopus0` is installed (`sudo apt-get install -y libopus0 ffmpeg`) and restart via `[2] Restart Music Bot`.
-- **View live errors**: Run `sudo ./install.sh` → `[6] View Bot Logs` → `[2] Live Logs` or `[3] Error Logs`.
-- **Update conflict rollback**: Check the backup path printed during `[4] Update Music Bot` inside `/var/backups/music-bot/`.
+### Documentation & Guides
+- **[INSTALL.md](INSTALL.md)** — Setup guide for Ubuntu 20.04–24.04+, Debian 11–13+, KVM/QEMU, Proxmox LXC, OpenVZ, Docker/Podman/Kubernetes, Pterodactyl/Pelican, and Dedicated servers.
+- **[NETWORK_DIAGNOSTICS.md](NETWORK_DIAGNOSTICS.md)** — How `/musicdiagnostics` and `network_diagnostics.py` verify DNS, TCP 443, IPv4/IPv6, and bidirectional UDP/STUN without hardcoding Discord endpoints.
+- **[TROUBLESHOOTING.md](TROUBLESHOOTING.md)** — Symptom-by-symptom fixes for voice timeouts, UDP blocks, `4017` DAVE E2EE, `4006`/`4014`/`4015`/`4021` close codes, FFmpeg/Opus errors, and container limitations.
