@@ -1,6 +1,6 @@
 """
 ==============================================================================
-HIGH-FIDELITY DISCORD MUSIC BOT (ALL-IN-ONE PRODUCTION EDITION)
+HIGH-FIDELITY DISCORD MUSIC BOT
 ==============================================================================
 Engineered for Linux KVM VPS, Pterodactyl/WispByte containers, Ubuntu/Debian,
 and Python 3.10 - 3.14 environments.
@@ -26,6 +26,7 @@ import random
 import shutil
 import asyncio
 import logging
+from logging.handlers import RotatingFileHandler
 import platform
 import tempfile
 import subprocess
@@ -41,6 +42,19 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 import yt_dlp
+
+from network_diagnostics import (
+    STATUS_FAIL,
+    STATUS_PASS,
+    STATUS_WARN,
+    format_report_text,
+    run_full_diagnostics,
+)
+from voice_manager import (
+    DiagnosticVoiceClient,
+    VoiceConnectionFailure,
+    VoiceConnectionManager,
+)
 
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
 if _ENV_PATH.is_file():
@@ -79,6 +93,14 @@ def _parse_default_volume(raw: str, default: float = 0.5) -> float:
         return default
 
 
+def _parse_int(raw: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        val = int((raw or "").strip())
+        return max(minimum, min(maximum, val))
+    except ValueError:
+        return default
+
+
 DISCORD_TOKEN = _clean_env_val(os.getenv("DISCORD_TOKEN", ""))
 COMMAND_PREFIX = _clean_env_val(os.getenv("COMMAND_PREFIX", "/")) or "/"
 SPOTIFY_CLIENT_ID = _clean_env_val(os.getenv("SPOTIFY_CLIENT_ID", ""))
@@ -91,17 +113,73 @@ YTDLP_COOKIES_PATH = (
 DEFAULT_VOLUME = _parse_default_volume(os.getenv("MUSIC_DEFAULT_VOLUME", "50"), 0.5)
 DEFAULT_247_ENABLED = _parse_bool(os.getenv("MUSIC_247_ENABLED", "false"), False)
 YTDLP_FORCE_IPV4 = _parse_bool(os.getenv("YTDLP_FORCE_IPV4", "true"), True)
-MAX_QUEUE = max(10, min(1000, int(os.getenv("MAX_QUEUE_SIZE", "250"))))
+MAX_QUEUE = _parse_int(os.getenv("MAX_QUEUE_SIZE", "250"), 250, 10, 1000)
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 FOOTER_TEXT = _clean_env_val(os.getenv("FOOTER_TEXT", "Made by Gamer Aditya")) or "Made by Gamer Aditya"
 IDLE_DISCONNECT_SECONDS = 120
 
-logging.basicConfig(
-    level=getattr(logging, LOG_LEVEL, logging.INFO),
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
-)
-logger = logging.getLogger("musicbot")
+
+class SecretRedactingFilter(logging.Filter):
+    """Prevents tokens, Spotify secrets, and auth headers from ever appearing in logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            redacted = msg
+            for secret in (DISCORD_TOKEN, SPOTIFY_CLIENT_SECRET):
+                if secret and len(secret) > 6 and secret in redacted:
+                    redacted = redacted.replace(secret, "[REDACTED]")
+            if redacted != msg:
+                record.msg = redacted
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+def _setup_logging() -> logging.Logger:
+    level = getattr(logging, LOG_LEVEL, logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    secret_filter = SecretRedactingFilter()
+
+    handlers: List[logging.Handler] = []
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(fmt)
+    stream_handler.addFilter(secret_filter)
+    handlers.append(stream_handler)
+
+    try:
+        log_dir = Path(__file__).resolve().parent / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            log_dir / "musicbot.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(fmt)
+        file_handler.addFilter(secret_filter)
+        handlers.append(file_handler)
+    except OSError:
+        # Container filesystem may restrict writes; stdout logging remains active
+        pass
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+    for existing in list(root_logger.handlers):
+        root_logger.removeHandler(existing)
+    for h in handlers:
+        root_logger.addHandler(h)
+
+    # Keep noisy HTTP/discord debug chatter controlled while capturing voice/gateway lifecycle
+    logging.getLogger("discord.http").setLevel(logging.WARNING)
+    logging.getLogger("discord.gateway").setLevel(logging.INFO)
+    logging.getLogger("discord.voice_state").setLevel(logging.INFO)
+    logging.getLogger("musicbot.voice").setLevel(logging.INFO)
+    return logging.getLogger("musicbot")
+
+
+logger = _setup_logging()
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
@@ -1013,8 +1091,10 @@ class GuildPlayer:
         self.generation: int = 0
         self._interrupt_reason: Optional[str] = None  # "skip" | "restart" | "stop"
         self.channel: Optional[discord.TextChannel] = None
+        self.last_voice_channel_id: Optional[int] = None
         self.panel_message: Optional[discord.Message] = None
         self.panel_lock = asyncio.Lock()
+        self._recovering: bool = False
 
     def elapsed(self) -> int:
         if not self.started_at or not self.current:
@@ -1060,7 +1140,7 @@ class GuildPlayer:
                             )
                         except discord.HTTPException:
                             pass
-                    await voice.disconnect()
+                    await self.bot._voice_manager.disconnect_clean(self.guild)
                     await self.update_panel()
             except asyncio.CancelledError:
                 pass
@@ -1073,38 +1153,26 @@ class GuildPlayer:
             self.task = asyncio.create_task(self.worker())
 
     async def ensure_voice_connected(self, target_channel: discord.VoiceChannel) -> discord.VoiceClient:
-        """Connects or recovers voice connection safely with permission checks."""
-        perms = target_channel.permissions_for(self.guild.me)
-        if not perms.view_channel or not perms.connect:
-            raise ExtractionError(f"I do not have permission to view or join **{target_channel.name}**.", permanent=True)
-        if not perms.speak:
-            raise ExtractionError(f"I do not have **Speak** permission in **{target_channel.name}**.", permanent=True)
-
-        if not ensure_opus_loaded():
-            raise RuntimeError("Opus audio encoder (libopus) could not be loaded on this server.")
-
-        voice: Optional[discord.VoiceClient] = self.guild.voice_client
-        if voice:
-            if voice.is_connected():
-                if voice.channel and voice.channel.id != target_channel.id:
-                    raise ExtractionError(
-                        f"I am already active in **{voice.channel.name}**. Join there or use `/disconnect`.",
-                        permanent=True,
-                    )
-                return voice
-            # Stale disconnected VoiceClient cleanup
-            try:
-                await voice.disconnect(force=True)
-            except Exception:
-                pass
-
+        """Connects or recovers voice connection safely with exponential backoff and diagnostics."""
         try:
-            return await target_channel.connect(timeout=25.0, reconnect=True, self_deaf=True)
-        except asyncio.TimeoutError:
-            raise ExtractionError(
-                "Voice connection timed out. Check outbound UDP ports and server firewall settings.",
-                permanent=False,
-            ) from None
+            voice = await self.bot._voice_manager.ensure_connected(self.guild, target_channel)
+            self.last_voice_channel_id = target_channel.id
+            return voice
+        except VoiceConnectionFailure as err:
+            raise ExtractionError(str(err), permanent=err.permanent) from None
+
+    async def pause_worker_preserving_queue(self):
+        """Stops active worker without wiping queue or current track progress (used during recovery)."""
+        self.cancel_idle_timer()
+        if self.current:
+            self.seek_offset = self.elapsed()
+            self.queue.appendleft(self.current)
+            self.current = None
+        self.generation += 1
+        self._interrupt_reason = "stop"
+        if self.task and not self.task.done():
+            self.task.cancel()
+        self.task = None
 
     async def stop_and_clear(self):
         """Stops current playback and clears the queue without disconnecting."""
@@ -1157,11 +1225,22 @@ class GuildPlayer:
 
                 source: Optional[discord.AudioSource] = None
                 stderr_file = None
+                played_started_ok = False
 
                 try:
                     voice: Optional[discord.VoiceClient] = self.guild.voice_client
                     if not voice or not voice.is_connected():
-                        logger.warning("Voice client not connected in %s; stopping worker.", self.guild.name)
+                        # Wait briefly in case discord.py is completing an internal 4015/4014 reconnect
+                        for _ in range(8):
+                            await asyncio.sleep(0.5)
+                            voice = self.guild.voice_client
+                            if voice and voice.is_connected():
+                                break
+                    if not voice or not voice.is_connected():
+                        logger.warning("Voice client not connected in %s; preserving track and pausing worker.", self.guild.name)
+                        if self.current:
+                            self.queue.appendleft(self.current)
+                            self.current = None
                         break
 
                     if not ensure_opus_loaded():
@@ -1304,7 +1383,7 @@ class GuildPlayer:
             self.task = None
             self._interrupt_reason = None
             await self.update_panel()
-            if not self.queue and not self.mode_24_7:
+            if not self.queue and not self.mode_24_7 and not self._recovering:
                 self.schedule_idle_disconnect()
 
     async def _queue_autoplay_next(self):
@@ -1787,12 +1866,20 @@ class MusicBot(commands.Bot):
         self._views_registered = False
         self._commands_synced = False
         self._startup_ready_logged = False
+        self._voice_manager = VoiceConnectionManager(self, ensure_opus_loaded)
+        self._bg_diag_started = False
 
     async def setup_hook(self):
         if not self._views_registered:
             self.add_view(MusicControlView(self))
             self._views_registered = True
             logger.info("Registered persistent MusicControlView.")
+
+    async def on_disconnect(self):
+        logger.warning("Discord Gateway disconnected; awaiting automatic resume/reconnect.")
+
+    async def on_resumed(self):
+        logger.info("Discord Gateway session resumed cleanly.")
 
     async def on_ready(self):
         if not self._startup_ready_logged:
@@ -1822,10 +1909,51 @@ class MusicBot(commands.Bot):
         if not panel_update_task.is_running():
             panel_update_task.start()
 
+        if not self._bg_diag_started:
+            self._bg_diag_started = True
+            asyncio.create_task(self._log_startup_network_diagnostics(), name="startup-network-diag")
+
+    async def _log_startup_network_diagnostics(self):
+        try:
+            report = await run_full_diagnostics(
+                deep_network_check=True,
+                mask_private_ips=True,
+                find_ffmpeg_fn=find_ffmpeg,
+                verify_ffmpeg_fn=verify_ffmpeg,
+                ensure_opus_fn=ensure_opus_loaded,
+            )
+            env = report.environment
+            net = report.network
+            logger.info(
+                "Startup Environment: OS=%s | Virt=%s | Container=%s | Arch=%s | Python=%s",
+                env.os_name,
+                env.virtualization,
+                env.container_runtime,
+                env.architecture,
+                env.python_version,
+            )
+            logger.info(
+                "Startup Network: DNS=%s | TCP443=%s | UDP_Socket=%s | UDP_STUN=%s | Restriction=%s",
+                net.dns_check.status if net.dns_check else "N/A",
+                net.tcp_gateway_check.status if net.tcp_gateway_check else "N/A",
+                net.udp_socket_check.status if net.udp_socket_check else "N/A",
+                net.udp_stun_roundtrip_check.status if net.udp_stun_roundtrip_check else "N/A",
+                net.upstream_udp_restriction,
+            )
+            if report.overall_status == STATUS_FAIL:
+                for item in report.advice:
+                    if item.severity == STATUS_FAIL:
+                        logger.warning("Diagnostic Alert [%s]: %s -> %s", item.scope, item.issue, item.solution)
+        except Exception as exc:
+            logger.debug("Startup network diagnostic probe failed: %s", exc)
+
     async def close(self):
         logger.info("Shutting down bot cleanly...")
         if panel_update_task.is_running():
             panel_update_task.cancel()
+
+        for guild_id in list(_players.keys()):
+            self._voice_manager.mark_intentional_disconnect(guild_id)
 
         for player in list(_players.values()):
             await player.shutdown_cleanup()
@@ -1860,7 +1988,7 @@ async def before_panel_update():
 
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    """Handles bot disconnects/moves and empty-channel auto-leave cleanly."""
+    """Handles bot disconnects/moves, unexpected drop recovery with queue preservation, and empty-channel auto-leave."""
     if not member.guild:
         return
 
@@ -1869,10 +1997,76 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     # Bot's own voice state changed
     if bot.user and member.id == bot.user.id:
         if before.channel and not after.channel:
-            logger.info("Bot disconnected from voice in %s; cleaning up active playback.", member.guild.name)
-            await player.shutdown_cleanup()
-            await player.update_panel()
+            if bot._voice_manager.consume_intentional_disconnect(member.guild.id):
+                logger.info("Bot intentionally disconnected from voice in %s.", member.guild.name)
+                await player.shutdown_cleanup()
+                await player.update_panel()
+                return
+
+            has_pending = bool(player.current or player.queue or player.mode_24_7)
+            if not has_pending:
+                logger.info("Bot disconnected from idle voice in %s; cleaning up.", member.guild.name)
+                await player.shutdown_cleanup()
+                await player.update_panel()
+                return
+
+            logger.warning(
+                "Unexpected voice disconnect in %s (from #%s); preserving %d queued track(s) and attempting recovery.",
+                member.guild.name,
+                before.channel.name,
+                len(player.queue) + (1 if player.current else 0),
+            )
+            player._recovering = True
+            await player.pause_worker_preserving_queue()
+            target_ch_id = before.channel.id
+
+            def _should_recover() -> bool:
+                ch = member.guild.get_channel(target_ch_id)
+                if not ch:
+                    return False
+                if player.mode_24_7:
+                    return True
+                humans_in_ch = [m for m in ch.members if not m.bot]
+                return len(humans_in_ch) > 0 and bool(player.queue or player.current)
+
+            async def _on_recovered(vc: discord.VoiceClient):
+                player._recovering = False
+                player.last_voice_channel_id = vc.channel.id if vc.channel else target_ch_id
+                if player.queue:
+                    player.start()
+                await player.update_panel()
+                if player.channel:
+                    try:
+                        await player.channel.send(
+                            embed=info_embed("🔄 Voice connection restored! Resuming queue automatically."),
+                            delete_after=15,
+                        )
+                    except discord.HTTPException:
+                        pass
+
+            async def _on_give_up(reason: str):
+                player._recovering = False
+                logger.warning("Voice recovery stopped in %s: %s", member.guild.name, reason)
+                await player.shutdown_cleanup()
+                await player.update_panel()
+                if player.channel:
+                    try:
+                        await player.channel.send(
+                            embed=error_embed(f"Voice connection lost ({reason})."),
+                            delete_after=20,
+                        )
+                    except discord.HTTPException:
+                        pass
+
+            bot._voice_manager.schedule_recovery(
+                member.guild,
+                target_ch_id,
+                on_reconnected=_on_recovered,
+                on_give_up=_on_give_up,
+                check_should_recover=_should_recover,
+            )
         elif before.channel and after.channel and before.channel.id != after.channel.id:
+            player.last_voice_channel_id = after.channel.id
             logger.info("Bot moved from %s to %s in %s.", before.channel.name, after.channel.name, member.guild.name)
         return
 
@@ -1897,7 +2091,7 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
             except discord.HTTPException:
                 pass
         await player.shutdown_cleanup()
-        await voice.disconnect()
+        await bot._voice_manager.disconnect_clean(member.guild)
         await player.update_panel()
 
 
@@ -2062,9 +2256,9 @@ async def stop_slash(interaction: discord.Interaction):
 @app_commands.guild_only()
 async def disconnect_slash(interaction: discord.Interaction):
     try:
-        voice, player = await require_same_voice(interaction)
+        _, player = await require_same_voice(interaction)
         await player.shutdown_cleanup()
-        await voice.disconnect()
+        await bot._voice_manager.disconnect_clean(interaction.guild)
         await safe_respond(interaction, embed=success_embed("Disconnected from voice chat 👋"))
         await player.update_panel()
     except ExtractionError as exc:
@@ -2422,6 +2616,176 @@ async def status_slash(interaction: discord.Interaction):
     await safe_respond(interaction, embed=embed)
 
 
+def _diag_badge(status: str) -> str:
+    if status == STATUS_PASS:
+        return "✅ PASS"
+    if status == STATUS_WARN:
+        return "⚠️ WARNING"
+    return "❌ FAIL"
+
+
+async def _is_diag_authorized(interaction: discord.Interaction) -> bool:
+    if await bot.is_owner(interaction.user):
+        return True
+    if interaction.guild and isinstance(interaction.user, discord.Member):
+        return bool(interaction.user.guild_permissions.administrator)
+    return False
+
+
+@bot.tree.command(name="musicdiagnostics", description="🩺 Admin/Owner diagnostics for voice networking, UDP, and audio stack")
+@app_commands.describe(
+    deep_check="Run live DNS, TCP 443, IPv4/IPv6, and bidirectional UDP/STUN probes (recommended)",
+    attach_report="Attach a sanitized diagnostic report text file (no secrets/tokens)",
+)
+@app_commands.default_permissions(administrator=True)
+async def musicdiagnostics_slash(
+    interaction: discord.Interaction,
+    deep_check: bool = True,
+    attach_report: bool = False,
+):
+    if not await _is_diag_authorized(interaction):
+        await safe_respond(
+            interaction,
+            embed=error_embed("Only the Bot Owner or Server Administrators can run `/musicdiagnostics`."),
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(thinking=True, ephemeral=True)
+
+    guild = interaction.guild
+    player = get_guild_player(bot, guild) if guild else None
+    telemetry = bot._voice_manager.get_telemetry(guild.id) if guild else None
+    voice = guild.voice_client if guild else None
+    last_err = (telemetry.last_error if telemetry and telemetry.last_error else bot._voice_manager.last_global_error) or None
+
+    voice_status = "Disconnected"
+    if voice and voice.is_connected():
+        ws_lat = f"{round(voice.latency * 1000)} ms" if voice.latency != float("inf") else "N/A"
+        voice_status = f"Connected (`{voice.channel.name if voice.channel else 'unknown'}` | WS {ws_lat})"
+    elif telemetry and telemetry.stage != "idle":
+        voice_status = f"Idle/Recovering (stage: `{telemetry.stage}`)"
+
+    discord_info = {
+        "Gateway": f"Connected (`{round(bot.latency * 1000)} ms`)" if not bot.is_closed() else "Closed",
+        "Voice Connection": voice_status,
+        "discord.py": f"v{discord.__version__}",
+        "Encryption / DAVE": (
+            f"`{telemetry.encryption_mode or 'N/A'}` / DAVE v{telemetry.dave_protocol_version}"
+            if telemetry
+            else "N/A"
+        ),
+        "Last Voice Error": (
+            f"`{telemetry.last_error_stage}` (code `{telemetry.last_close_code}`): {telemetry.last_error[:140]}"
+            if telemetry and telemetry.last_error
+            else (last_err[:160] if last_err else "None")
+        ),
+    }
+
+    spotify_state = (
+        "OAuth Configured"
+        if (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET)
+        else "Public Embed/oEmbed Fallback"
+    )
+    music_info = {
+        "Audio Sources": f"YouTube / SoundCloud / Spotify ({spotify_state})",
+        "Player State": (
+            f"{'Playing' if (voice and voice.is_playing()) else 'Paused' if (voice and voice.is_paused()) else 'Idle'} | "
+            f"Queue: {len(player.queue)} | 24/7: {'On' if player.mode_24_7 else 'Off'}"
+            if player
+            else "DM Scope"
+        ),
+    }
+
+    report = await run_full_diagnostics(
+        deep_network_check=deep_check,
+        mask_private_ips=True,
+        find_ffmpeg_fn=find_ffmpeg,
+        verify_ffmpeg_fn=verify_ffmpeg,
+        ensure_opus_fn=ensure_opus_loaded,
+        discord_info=discord_info,
+        music_info=music_info,
+        last_voice_error=last_err,
+    )
+
+    env = report.environment
+    net = report.network
+    deps = report.dependencies
+
+    color = (
+        discord.Color.green()
+        if report.overall_status == STATUS_PASS
+        else discord.Color.gold()
+        if report.overall_status == STATUS_WARN
+        else discord.Color.red()
+    )
+    embed = make_embed(
+        title=f"🩺 Music Bot Voice & Network Diagnostics [{_diag_badge(report.overall_status)}]",
+        description=f"Environment: **{env.hosting_environment}** • Generated `{report.generated_at}`",
+        color=color,
+    )
+
+    sys_val = (
+        f"**OS:** `{env.os_name} {env.os_version}`\n"
+        f"**Virtualization:** `{env.virtualization}`\n"
+        f"**Container:** `{env.container_runtime}`\n"
+        f"**Arch / Python:** `{env.architecture}` / `Python {env.python_version}`"
+    )
+    embed.add_field(name="🖥️ System", value=sys_val[:1024], inline=False)
+
+    iface_disp = ", ".join(net.interfaces[:2]) if net.interfaces else "N/A"
+    net_lines = [
+        f"**Interface / GW:** `{iface_disp}` | `{net.default_gateway_v4}`",
+        f"**DNS:** {_diag_badge(net.dns_check.status)} ({net.dns_check.summary})" if net.dns_check else "**DNS:** N/A",
+    ]
+    if net.tcp_gateway_check:
+        net_lines.append(f"**TCP 443:** {_diag_badge(net.tcp_gateway_check.status)} ({net.tcp_gateway_check.summary})")
+    if net.ipv4_check:
+        net_lines.append(f"**IPv4 / IPv6:** {_diag_badge(net.ipv4_check.status)} / {_diag_badge(net.ipv6_check.status) if net.ipv6_check else 'N/A'}")
+    if net.udp_socket_check:
+        net_lines.append(f"**UDP Socket:** {_diag_badge(net.udp_socket_check.status)} ({net.udp_socket_check.summary})")
+    if net.udp_dns_roundtrip_check:
+        net_lines.append(f"**UDP DNS (53):** {_diag_badge(net.udp_dns_roundtrip_check.status)} ({net.udp_dns_roundtrip_check.summary})")
+    if net.udp_stun_roundtrip_check:
+        net_lines.append(f"**UDP STUN:** {_diag_badge(net.udp_stun_roundtrip_check.status)} ({net.udp_stun_roundtrip_check.summary})")
+    net_lines.append(f"**Upstream UDP:** `{net.upstream_udp_restriction}`")
+    embed.add_field(name="🌐 Network", value="\n".join(net_lines)[:1024], inline=False)
+
+    voice_deps_line = " | ".join(
+        f"{k}: {_diag_badge(deps[k].status)}" for k in ("PyNaCl", "davey", "libopus") if k in deps
+    )
+    disc_val = (
+        f"**Gateway:** {discord_info['Gateway']}\n"
+        f"**Voice:** {discord_info['Voice Connection']}\n"
+        f"**Library:** `{discord_info['discord.py']}` | **Crypto:** {discord_info['Encryption / DAVE']}\n"
+        f"**Voice Deps:** {voice_deps_line}\n"
+        f"**Last Error:** {discord_info['Last Voice Error']}"
+    )
+    embed.add_field(name="🎧 Discord", value=disc_val[:1024], inline=False)
+
+    music_val = (
+        f"**FFmpeg:** {_diag_badge(deps['ffmpeg'].status)} (`{deps['ffmpeg'].summary[:100]}`)\n"
+        f"**yt-dlp:** {_diag_badge(deps['yt-dlp'].status)} (`{deps['yt-dlp'].summary}`)\n"
+        f"**Sources:** {music_info['Audio Sources']}\n"
+        f"**Player:** {music_info['Player State']}"
+    )
+    embed.add_field(name="🎵 Music", value=music_val[:1024], inline=False)
+
+    adv_lines = [
+        f"• **[{a.severity}] ({a.scope}) {a.issue}**\n  ↳ {a.solution}"
+        for a in report.advice[:3]
+    ]
+    embed.add_field(name="🛠️ Troubleshooting", value="\n".join(adv_lines)[:1024], inline=False)
+
+    if attach_report:
+        import io
+        report_txt = format_report_text(report)
+        file_obj = discord.File(io.BytesIO(report_txt.encode("utf-8")), filename="music_diagnostics_report.txt")
+        await interaction.followup.send(embed=embed, file=file_obj, ephemeral=True)
+    else:
+        await safe_respond(interaction, embed=embed, ephemeral=True)
+
+
 # ==============================================================================
 # STARTUP BANNER & TERMINAL STATUS DISPLAY
 # ==============================================================================
@@ -2552,6 +2916,15 @@ async def main():
     else:
         print_status("WARN", "Opus library could not be preloaded; install libopus0 on Linux for voice.")
         logger.warning("Opus library could not be preloaded; Discord voice may fail on Linux unless libopus0 is installed.")
+
+    # Verify PyNaCl and davey voice crypto dependencies early
+    try:
+        import nacl.secret  # noqa: F401
+        import davey  # noqa: F401
+        logger.info("Voice crypto stack verified (PyNaCl + davey DAVE v%s).", getattr(davey, "DAVE_PROTOCOL_VERSION", "?"))
+    except ImportError as dep_err:
+        print_status("WARN", f"Voice dependency missing: {dep_err}. Voice connections may fail until installed.")
+        logger.warning("Voice dependency missing: %s", dep_err)
 
     import signal
     loop = asyncio.get_running_loop()
