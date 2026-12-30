@@ -1,0 +1,25 @@
+[Unit]
+Description=Discord Music Bot - Gamer Aditya
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/music-bot
+ExecStart=/usr/bin/python3 -u /opt/music-bot/bot.py --no-auto-install
+Restart=always
+RestartSec=5s
+KillSignal=SIGINT
+TimeoutStopSec=15s
+
+# Security sandboxing
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+
+# Environment
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
